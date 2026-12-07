@@ -450,3 +450,31 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     }
     eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
 }
+
+/// Each lane publishes its thread ID. Gather from lane 32, then lane 31,
+/// so both cross-half directions and reuse of the same scratch are exercised.
+#[test]
+fn backward_permutes_gather_from_the_other_host_wave() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let native = native(&[
+        0x7E04_02FF, 128,          // v2 = byte address of lane 32
+        0xDACC_0000, 0x0100_0002, // v1 = bpermute(v2, v0)
+        0x3406_0082,              // v3 = thread ID * 4
+        0xE070_1000, 0x8002_0103, // output[thread ID] = v1
+        0x7E04_02FF, 124,          // v2 = byte address of lane 31
+        0xDACC_0000, 0x0100_0002,
+        0xE070_1100, 0x8002_0103, // output[64 + thread ID] = v1
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let shader = lowered(&native, &p, &HashSet::new()).unwrap();
+    let host = Host::new(false).expect("SM 6.6 hardware device");
+    let (root, pso) = host.compute_pipeline(&shader).unwrap();
+    let out = host.dispatch(&root, &pso, &Dispatch {
+        roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+        views: &[View::RawUav(128)],
+        samplers: &[],
+        groups: [1, 1, 1],
+    }).unwrap();
+    assert_eq!(&out[0][..64], &[32; 64]);
+    assert_eq!(&out[0][64..128], &[31; 64]);
+}

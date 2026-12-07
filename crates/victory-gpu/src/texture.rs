@@ -1008,42 +1008,94 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    const PAGE: usize = 4096;
+    let first = at / PAGE;
+    let count = at.saturating_add(len - 1) / PAGE - first + 1;
+    let mut there = 0;
+    visit_readable(count, |i| (first + i) * PAGE, |_, present| {
+        there += usize::from(present);
+        present || !all
+    });
+    (there, count)
+}
+
+/// Query up to 256 sample pages per syscall. A nonresident page may still
+/// be readable, so probe it with the same kernel read used for dense ranges.
+fn visit_readable(count: usize, address: impl Fn(usize) -> usize, visit: impl FnMut(usize, bool) -> bool) {
+    // Texture readiness checks often ask about a single page. Give that
+    // path one query record instead of initializing all 256 batch records.
+    if count == 1 {
+        visit_readable_batches::<1>(count, address, visit);
+    } else if count > 1 {
+        visit_readable_batches::<256>(count, address, visit);
+    }
+}
+
+fn visit_readable_batches<const N: usize>(
+    count: usize,
+    address: impl Fn(usize) -> usize,
+    mut visit: impl FnMut(usize, bool) -> bool,
+) {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const KERNEL_PAGE: usize = 4096;
-    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
-    let of = last - first + 1;
-    let mut there = 0;
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
-    let mut page = first;
-    while page <= last {
-        let n = (last - page + 1).min(info.len());
+    // SAFETY: plain data initialized for the Windows query.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; N] = unsafe { std::mem::zeroed() };
+    for base in (0..count).step_by(info.len()) {
+        let n = (count - base).min(info.len());
         for (i, entry) in info[..n].iter_mut().enumerate() {
-            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+            entry.VirtualAddress = address(base + i) as *mut _;
         }
-        // SAFETY: `n` entries of the size given; our own process.
+        // SAFETY: n initialized entries and a handle to this process.
         let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
+            K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(),
+                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32)
         } != 0;
         for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
-                there += 1;
-            } else if all {
-                return (there, of);
+            // SAFETY: Flags is the raw representation of the returned attributes.
+            let resident = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            let present = resident || crate::host::read_into(entry.VirtualAddress.cast(), &mut [0u8]);
+            if !visit(base + i, present) {
+                return;
             }
         }
-        page += n;
     }
-    (there, of)
+}
+
+const TEXTURE_BLOCK: usize = 64 << 10;
+
+/// Number of console blocks touched and the byte interval sampled per block.
+fn block_count(start: usize, end: usize) -> usize {
+    if end <= start { 0 } else { (end - 1) / TEXTURE_BLOCK - start / TEXTURE_BLOCK + 1 }
+}
+
+fn block_span(start: usize, end: usize, index: usize) -> (usize, usize) {
+    let block = (start / TEXTURE_BLOCK + index) * TEXTURE_BLOCK;
+    (start.max(block), end.min(block.saturating_add(TEXTURE_BLOCK)))
+}
+
+#[cfg(test)]
+mod texture_block_tests {
+    use super::{TEXTURE_BLOCK as B, block_count, block_span};
+
+    #[test]
+    fn batched_samples_match_the_original_block_walk() {
+        for start in [0, 1, 4095, B - 1, B, usize::MAX - 3 * B] {
+            for len in [0, 1, B - 1, B, B + 1, 255 * B, 256 * B, 257 * B + 3] {
+                let end = start.saturating_add(len);
+                let mut expected = Vec::new();
+                if start < end {
+                    let mut at = start & !(B - 1);
+                    while at < end {
+                        expected.push((at.max(start), at.saturating_add(B).min(end)));
+                        at = at.saturating_add(B);
+                    }
+                }
+                let spans: Vec<_> = (0..block_count(start, end)).map(|i| block_span(start, end, i)).collect();
+                assert_eq!(spans, expected);
+                assert_eq!(spans.iter().map(|(a, b)| b - a).sum::<usize>(), end - start);
+            }
+        }
+    }
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
@@ -1094,16 +1146,16 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // for each of its missing pages, every frame it stayed due: 1,663
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
         let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
+        visit_readable(block_count(start, end),
+            |i| block_span(start, end, i).0 & !4095,
+            |i, present| {
+                if present {
+                    let (lo, hi) = block_span(start, end, i);
+                    there += (hi - lo) as u64;
+                }
+                true
+            });
         return there;
     }
     let (mut p, mut there) = (start, 0u64);

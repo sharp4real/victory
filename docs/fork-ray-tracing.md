@@ -61,6 +61,13 @@ shaders and emulates the one instruction.
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
 
+The translator also handles a structure descriptor whose high address bits and
+box-sort flag come from a scalar register at dispatch time. Dword 3 must still
+identify a supported structure type and triangle return mode. Synthetic tests
+translate both the 32-bit and 64-bit node instructions on Linux. The Windows
+execution test checks sorted and unsorted results against the CPU reference,
+including an address above 2^40. In-game coverage of this form is unknown.
+
 ## Known gaps
 
 - With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few

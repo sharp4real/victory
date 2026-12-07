@@ -169,8 +169,9 @@ pub enum BvhNodes {
     Resource,
     /// Title memory by address: the code makes the descriptor from numbers
     /// (the title: the whole address space, or one structure's address in
-    /// dword 0). Dwords 1 and 3, which hold its flags.
-    Memory { word1: u32, word3: u32 },
+    /// dword 0). Dword 3 identifies the structure. Dword 1 can be supplied
+    /// at dispatch time and holds both high address bits and the sort flag.
+    Memory { word1: Option<u32>, word3: u32 },
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -266,9 +267,10 @@ pub fn track(
                         _ => None,
                     };
                     match (word(1), word(3)) {
-                        (Some(Term::Const(word1)), Some(Term::Const(word3)))
+                        (Some(high), Some(Term::Const(word3)))
                             if word3 >> 28 == crate::bvh::DESCRIPTOR_TYPE =>
                         {
+                            let word1 = if let Term::Const(n) = high { Some(n) } else { None };
                             out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
                         }
                         _ => {

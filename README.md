@@ -40,7 +40,7 @@ The previous `main` (VItoriaBr + fxceless + low textures, ~3 fps) is kept on the
 | Opening cutscene, prologue | 🟡 **7-9 fps** (113-141 ms a frame), up from ~3 fps |
 | Characters | ✅ Bodies, faces and hair drawn |
 | Textures | 🟡 Some walls, posters and wire mesh differ from launch to launch |
-| Ray tracing | ⚪ Off (its structure builder is not emulated) |
+| Ray tracing | ⚪ Experimental and off by default. The translator implements ray/node tests, but the full builder and in-game lighting remain unverified. [Implementation status](docs/fork-ray-tracing.md) |
 
 Where a frame goes on the RX 6700 XT: about 70-80 ms preparing it (copying the title's memory to the card), 60-75 ms
 copying results back (partly overlapping), and only 22-40 ms of GPU work. The single submitting thread is the limit,

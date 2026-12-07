@@ -243,6 +243,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// One dword per console lane for backward permutes in a full, converged wave.
+    permute_slot: Option<u32>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1265,6 +1267,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut permute_slot = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1391,6 +1394,18 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+            }
+            // One complete console wave reaches each instruction together in a
+            // straight-line program. Both host waves can therefore rendezvous
+            // even when EXEC masks individual lanes. Reserve private LDS only
+            // for programs that actually need the cross-half gather.
+            if exchange.is_some() && group == 64 && p.blocks.len() == 1
+                && matches!(x.st.exits.as_slice(), [LaneExit::End])
+                && super::group_sync() != 0 && s.lds_dwords <= 8192 - 64
+                && insts().any(|i| i.name() == "ds_bpermute_b32")
+            {
+                permute_slot = Some(s.lds_dwords);
+                s.lds_dwords += 64;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -1536,6 +1551,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            permute_slot,
             clane: None,
             pair: None,
             halves,
@@ -4327,11 +4343,7 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
+            let split = self.exchange.as_ref().is_some_and(|e| !e.1);
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
@@ -4347,7 +4359,23 @@ impl<'a> Lower<'a> {
                 }
                 None => x,
             };
-            let r = self.read_lane(x, src);
+            let r = if split {
+                let slot = self.permute_slot.ok_or("a lane permute across two host waves")?;
+                let base = self.s.m.i32(slot);
+                let lds = self.s.lds();
+                let lane = self.console_lane();
+                let mine = self.s.m.bin(c, Bin::Add, base, lane);
+                let ptr = self.s.m.element(c, lds, mine);
+                self.s.m.store(c, ptr, x);
+                self.group_sync(c);
+                let source = self.s.m.bin(c, Bin::Add, base, src);
+                let ptr = self.s.m.element(c, lds, source);
+                let value = self.s.m.load(c, ptr);
+                self.group_sync(c);
+                value
+            } else {
+                self.read_lane(x, src)
+            };
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());

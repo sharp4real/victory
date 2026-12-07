@@ -84,7 +84,7 @@ mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -965,6 +965,15 @@ mod tests {
     fn a_backward_permute_reads_the_lane_its_address_names() {
         // v_mov_b32 v2, 11; ds_bpermute_b32 v1, v0, v2
         stores_v1(&[0x7E04_028B, 0xDACC_0000, 0x0100_0200]).unwrap();
+    }
+
+    #[test]
+    fn a_full_console_wave_can_gather_across_two_host_waves() {
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        // Byte address 128 reads lane 32. Store its thread ID from v0.
+        let result = stores_v1(&[0x7E04_02FF, 128, 0xDACC_0000, 0x0100_0002]);
+        lower::TEST_HOST_WAVE.set(was);
+        result.unwrap();
     }
 
     /// A carry-in reading a join of compares after a divergent branch. A

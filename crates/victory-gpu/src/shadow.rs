@@ -830,66 +830,209 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Returns a snapshot buffer to the pool, keeping at most eight buffers
+/// within the total capacity budget. Under memory pressure, release the
+/// idle pool too; dropping only this buffer would leave old reservations.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let kept = pool_most();
+    let short = kept == 0 || short_of_memory();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if short {
+        pool.clear();
+        return;
+    }
     pool.push(v);
+    trim_pool(&mut pool, kept);
+}
+
+/// Prefer larger reusable buffers, but never exceed the capacity budget.
+/// An oversized buffer must not prevent smaller buffers from being kept.
+fn trim_pool(pool: &mut Vec<Vec<u8>>, budget: usize) {
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
+    let (mut count, mut remaining) = (0, budget);
     pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
+        let size = v.capacity();
+        if size == 0 || size > remaining || count == 8 {
+            return false;
+        }
+        count += 1;
+        remaining -= size;
+        true
     });
+}
+
+/// Maximum idle snapshot capacity (`VICTORY_SNAPSHOT_POOL_MB`, default 512).
+/// Active snapshots are separate: this limits reuse, not title memory.
+fn pool_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|mb| mb.checked_mul(1 << 20))
+            .unwrap_or(512 << 20)
+    })
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::trim_pool;
+
+    #[test]
+    fn oversized_buffers_do_not_displace_fitting_buffers() {
+        let mut pool = vec![Vec::with_capacity(170), Vec::with_capacity(64), Vec::with_capacity(32)];
+        trim_pool(&mut pool, 128);
+        assert_eq!(pool.iter().map(Vec::capacity).collect::<Vec<_>>(), [64, 32]);
+    }
+
+    #[test]
+    fn capacity_and_count_are_bounded() {
+        for budget in [0, 1, 31, 64, 128, 512, usize::MAX] {
+            let mut pool: Vec<Vec<u8>> = (0..24).map(|i| Vec::with_capacity(i * 7)).collect();
+            trim_pool(&mut pool, budget);
+            assert!(pool.len() <= 8);
+            assert!(pool.iter().map(Vec::capacity).sum::<usize>() <= budget);
+            assert!(pool.iter().all(|v| v.capacity() > 0));
+        }
+    }
+}
+
+/// Whether the PC is short of physical memory now (under 1 GiB free), looked
+/// at at most every 250 ms.
+///
+/// Where it is, a snapshot buffer given back is dropped and not kept: the
+/// pool would hold it for the rest of the run. Nothing breaks: the next copy
+/// that needs a snapshot makes one, which is the cost the pool saves (paid
+/// again, once, and not a fault). A PC with 16 GB reaches this while the world
+/// streams in, with the title's heaps, the page pool and the driver's copies
+/// of everything it has shown.
+fn short_of_memory() -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    /// What the last look at the memory said, and when it was taken.
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((taken, short)) = *last
+        && taken.elapsed() < std::time::Duration::from_millis(250)
+    {
+        return short;
+    }
+    // SAFETY: plain data the call fills in, of the size it is told.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let answered = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    let short = answered && m.ullAvailPhys < 1 << 30;
+    *last = Some((std::time::Instant::now(), short));
+    short
 }
 
 const NOT_WATCHED: u8 = 2;
 
-/// Where `a` and `b` (of one length) first differ, compared eight bytes at
-/// a time.
+/// The block [`first_difference`] and [`last_difference`] compare at a
+/// time: a whole block is one comparison of slices (which the compiler
+/// makes a wide compare), and only the block that differs is walked byte
+/// by byte. The compare after a submission runs these on up to some 970
+/// pieces of 64 KiB a frame, most of whose bytes are the same: those cost
+/// a block each, not a byte each.
+const DIFF_BLOCK: usize = 32;
+
+/// Where `a` and `b` (of one length) first differ, compared
+/// [`DIFF_BLOCK`] bytes at a time.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    let from = a[..whole]
-        .as_chunks::<8>().0.iter()
-        .zip(b[..whole].chunks_exact(8))
+    let len = a.len().min(b.len());
+    let whole = len / DIFF_BLOCK * DIFF_BLOCK;
+    if let Some(block) = a[..whole]
+        .chunks_exact(DIFF_BLOCK)
+        .zip(b[..whole].chunks_exact(DIFF_BLOCK))
         .position(|(x, y)| x != y)
-        .map_or(whole, |word| word * 8);
-    a[from..].iter().zip(&b[from..]).position(|(x, y)| x != y).map(|i| from + i)
+    {
+        let at = block * DIFF_BLOCK;
+        return a[at..at + DIFF_BLOCK]
+            .iter()
+            .zip(&b[at..at + DIFF_BLOCK])
+            .position(|(x, y)| x != y)
+            .map(|i| at + i);
+    }
+    a[whole..len].iter().zip(&b[whole..len]).position(|(x, y)| x != y).map(|i| whole + i)
 }
 
-/// Where `a` and `b` (of one length) last differ.
+/// Where `a` and `b` (of one length) last differ, compared
+/// [`DIFF_BLOCK`] bytes at a time.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    if let Some(i) = a[whole..].iter().zip(&b[whole..]).rposition(|(x, y)| x != y) {
+    let len = a.len().min(b.len());
+    let whole = len / DIFF_BLOCK * DIFF_BLOCK;
+    if let Some(i) = a[whole..len].iter().zip(&b[whole..len]).rposition(|(x, y)| x != y) {
         return Some(whole + i);
     }
-    let word = a[..whole]
-        .as_chunks::<8>().0.iter()
-        .zip(b[..whole].chunks_exact(8))
-        .rposition(|(x, y)| x != y)?
-        * 8;
-    a[word..word + 8]
+    let block = a[..whole]
+        .chunks_exact(DIFF_BLOCK)
+        .zip(b[..whole].chunks_exact(DIFF_BLOCK))
+        .rposition(|(x, y)| x != y)?;
+    let at = block * DIFF_BLOCK;
+    a[at..at + DIFF_BLOCK]
         .iter()
-        .zip(&b[word..word + 8])
+        .zip(&b[at..at + DIFF_BLOCK])
         .rposition(|(x, y)| x != y)
-        .map(|i| word + i)
+        .map(|i| at + i)
+}
+
+thread_local! {
+    /// Scratch memory for the title's side of what shaders wrote: at most
+    /// [`PIECE`] bytes, taken and given back instead of made for every
+    /// declared range. There are some 7,000 declared ranges a frame, and
+    /// each made and zeroed a 64 KiB buffer whether or not anything of it
+    /// differed (most do not: a range is declared for every buffer a
+    /// shader can write, and only some pieces of one come back changed).
+    static TITLE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Calls `f` with `n` bytes of this thread's scratch memory. Their contents
+/// are whatever the last call left: a caller fills what it reads from them
+/// (`crate::host::read_into`).
+fn with_title_scratch<R>(n: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    TITLE_SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.len() < n {
+            scratch.resize(n, 0);
+        }
+        f(&mut scratch[..n])
+    })
 }
 
 #[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
 
+    #[test]
+    fn unaligned_and_piece_sized_searches_match_scalar() {
+        let mut seed = 7u64;
+        for len in [0, 1, 31, 32, 33, 255, 4095, 4096, 65535, 65536] {
+            for offset in 0..32 {
+                let a = vec![0x5a; len + offset];
+                let mut b = a.clone();
+                let left = &a[offset..];
+                assert_eq!(first_difference(left, &b[offset..]), None);
+                assert_eq!(last_difference(left, &b[offset..]), None);
+                for _ in 0..16 {
+                    if len > 0 {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        b[offset + (seed as usize % len)] ^= 0xa5;
+                    }
+                    let right = &b[offset..];
+                    assert_eq!(first_difference(left, right), left.iter().zip(right).position(|(x, y)| x != y));
+                    assert_eq!(last_difference(left, right), left.iter().zip(right).rposition(|(x, y)| x != y));
+                }
+            }
+        }
+    }
+
     /// The word-wise searches agree with the byte-wise ones they replace.
     #[test]
     fn differences_are_found_as_byte_by_byte() {
-        let base: Vec<u8> = (0..61u32).map(|i| (i * 7 + 3) as u8).collect();
+        let base: Vec<u8> = (0..96u32).map(|i| (i * 7 + 3) as u8).collect();
         let same = base.clone();
         assert_eq!(first_difference(&base, &same), None);
         assert_eq!(last_difference(&base, &same), None);
-        for len in [0usize, 1, 7, 8, 9, 16, 23, 61] {
+        for len in [0usize, 1, 7, 8, 9, 16, 23, 31, 32, 33, 61, 64, 65, 96] {
             for at in 0..len {
                 for other in at..len {
                     let (a, mut b) = (&base[..len], base[..len].to_vec());
@@ -959,6 +1102,15 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 pub(crate) fn wide_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_some_and(|v| v == "1"))
+}
+
+/// Whether the stale pages of a copy are copied up on several threads
+/// (`VICTORY_WIDE_UP=1`; off by default). See [`Shadow::copy_runs`]: the
+/// ranges are disjoint, so this changes which thread copies a run, and
+/// nothing else about the bytes or the order of the marks.
+pub(crate) fn wide_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_UP").is_some_and(|v| v == "1"))
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -1103,7 +1255,10 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
 /// and a range `[address, end)` its shaders may have written, declared and
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
-pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+/// `narrow` requires stable copy and snapshot bytes. Relay callers pass false:
+/// later flights can write while scanning, so they recheck whole pieces under
+/// the snapshot lock in `relay_merge`.
+pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)], narrow: bool) -> Vec<Vec<(usize, usize)>> {
     let scans = work
         .iter()
         .map(|(shadow, address, end)| {
@@ -1116,7 +1271,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             }
         })
         .collect();
-    find_pieces(scans)
+    find_pieces(scans, narrow)
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
@@ -1125,7 +1280,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>, narrow: bool) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
@@ -1158,7 +1313,16 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                             std::slice::from_raw_parts((before + at) as *const u8, n),
                         )
                     };
-                    if now != old {
+                    if narrow {
+                        // Completed submissions: compute the exact span here
+                        // so the merge does not scan the same piece again.
+                        if let Some(first) = first_difference(now, old) {
+                            let last = last_difference(now, old).unwrap_or(first);
+                            pieces.push((at + first, last + 1 - first));
+                        }
+                    } else if now != old {
+                        // Relay: bytes can change between comparisons. Keep
+                        // the whole piece for the merge's locked recheck.
                         pieces.push((at, n));
                     }
                     at += n;
@@ -1312,7 +1476,18 @@ mod wide_tests {
         // A scan of nothing (a range whose snapshot is gone).
         scans.push((0, 0, 0, 0, 0));
         wanted.push(Vec::new());
-        assert_eq!(find_pieces(scans), wanted);
+        assert_eq!(find_pieces(scans.clone(), false), wanted);
+        let narrowed: Vec<Vec<(usize, usize)>> = wanted.iter().map(|pieces| {
+            pieces.iter().map(|&(at, n)| {
+                // Independent scalar oracle, including piece/job boundaries.
+                let a = &now[at..at + n];
+                let b = &old[at..at + n];
+                let first = a.iter().zip(b).position(|(x, y)| x != y).unwrap();
+                let last = a.iter().zip(b).rposition(|(x, y)| x != y).unwrap();
+                (at + first, last + 1 - first)
+            }).collect()
+        }).collect();
+        assert_eq!(find_pieces(scans, true), narrowed);
     }
 }
 
@@ -1884,8 +2059,9 @@ impl Shadow {
         self.copy_back_with(address, len, None)
     }
 
-    /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
-    /// that differ from the snapshot, found beforehand ([`find_all`]).
+    /// [`Shadow::copy_back`]; `found`, if given, is the spans of the range
+    /// that differ from the snapshot, narrowed to the first and the last of
+    /// their differing bytes and found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         crate::zone!("copy back");
         if self.place.is_some() {
@@ -1923,46 +2099,44 @@ impl Shadow {
             for &(at, n) in &differing {
                 self.changed(at, at + n);
             }
-            let mut title = vec![0u8; PIECE];
-            for (at, n) in differing {
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
-                // From the first byte that differs to the last: title
-                // memory is read and written there only (a shader that sets
-                // a few words of a piece cost a read, a walk and a write of
-                // all 64 KiB of it).
-                let Some(first) = first_difference(host, old) else {
-                    continue;
-                };
-                let last = last_difference(host, old).unwrap_or(first);
-                let (at, n) = (at + first, last + 1 - first);
-                let (host, old) = (&mut host[first..=last], &old[first..=last]);
-                let title = &mut title[..n];
-                if !crate::host::read_into((start + at) as *const u8, title) {
-                    continue;
+            // This thread's title scratch memory, not a fresh buffer for
+            // every range (see `TITLE_SCRATCH`).
+            with_title_scratch(PIECE, |title| {
+                for (at, n) in differing {
+                    // SAFETY: inside the mapping; only the submitting thread
+                    // writes it.
+                    let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                    let old = &before[at - from..at - from + n];
+                    // From the first byte that differs to the last, as
+                    // `differing` and `find_all` hand them: title memory is
+                    // read and written there only (a shader that sets a few
+                    // words of a piece cost a read, a walk and a write of all
+                    // 64 KiB of it).
+                    let title = &mut title[..n];
+                    if !crate::host::read_into((start + at) as *const u8, title) {
+                        continue;
+                    }
+                    // Title memory with the GPU's bytes put in; the copy takes
+                    // the title's bytes in turn.
+                    // Without a branch, so the loop runs many bytes at a time:
+                    // the GPU's byte where the copy's byte is not what it was
+                    // before the submission, else the title's. (With the two
+                    // searches above this was 44 ms a frame for 970 pieces.)
+                    let mut differs = 0u8;
+                    for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
+                        let gpu = if *h != *o { 0xffu8 } else { 0 };
+                        let merged = (*t & !gpu) | (*h & gpu);
+                        differs |= merged ^ *t;
+                        *t = merged;
+                        *h = merged;
+                    }
+                    if differs != 0 {
+                        crate::watch::writing(start + at, n);
+                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                        written += n;
+                    }
                 }
-                // Title memory with the GPU's bytes put in; the copy takes
-                // the title's bytes in turn.
-                // Without a branch, so the loop runs many bytes at a time:
-                // the GPU's byte where the copy's byte is not what it was
-                // before the submission, else the title's. (With the two
-                // searches above this was 44 ms a frame for 970 pieces.)
-                let mut differs = 0u8;
-                for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
-                    let gpu = if *h != *o { 0xffu8 } else { 0 };
-                    let merged = (*t & !gpu) | (*h & gpu);
-                    differs |= merged ^ *t;
-                    *t = merged;
-                    *h = merged;
-                }
-                if differs != 0 {
-                    crate::watch::writing(start + at, n);
-                    crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                    written += n;
-                }
-            }
+            });
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
             // frame). Asking about the whole range here, to note them
@@ -2054,8 +2228,16 @@ impl Shadow {
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
     /// `[from, to)` of the copy that differ from `before` (the bytes from
-    /// `from` on), as (offset, bytes) in order; compared on several threads
-    /// when the range is big.
+    /// `from` on), as (offset, bytes) in order — and of those pieces only
+    /// the bytes from the first to the last that differ, which is all of
+    /// the piece where it differs wholly — compared on several threads when
+    /// the range is big.
+    ///
+    /// The span is narrowed here, in the same pass that finds the piece:
+    /// `Shadow::copy_back_with` used to compare every piece whole and then
+    /// look for the first and the last differing byte of each, three passes
+    /// over bytes most of which are the same (the card writes a few words of
+    /// a piece).
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
         let (start, data) = (self.start as usize, self.data as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
@@ -2066,8 +2248,10 @@ impl Shadow {
                 // SAFETY: inside the mapping, which nothing writes while a
                 // submission's results are compared.
                 let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
-                    found.push((at, n));
+                let old = &before[at - from..at - from + n];
+                if let Some(first) = first_difference(host, old) {
+                    let last = last_difference(host, old).unwrap_or(first);
+                    found.push((at + first, last + 1 - first));
                 }
                 at += n;
             }
@@ -2440,7 +2624,19 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        // Stream copies on the default path. Only parallel preparation
+        // needs to allocate a list and defer the copies until after the walk.
+        let parallel = wide_up();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut bytes = 0;
+        let mut copy_run = |a, b| {
+            if parallel {
+                runs.push((a, b));
+            } else {
+                bytes += self.copy_timed(a, b);
+            }
+        };
+        let mut run = None;
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -2460,14 +2656,78 @@ impl Shadow {
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy_timed((first * PAGE).max(from), (page * PAGE).min(to));
+                copy_run((first * PAGE).max(from), (page * PAGE).min(to));
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy_timed((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            copy_run((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
         }
-        bytes
+        if parallel { self.copy_runs(runs) } else { bytes }
+    }
+
+    /// Copies the runs of stale pages [`Shadow::copy_stale`] found, on
+    /// several threads when they are many and big enough to pay for it
+    /// (`VICTORY_WIDE_UP=1`; off by default, which copies them one after
+    /// the other on this thread as before).
+    ///
+    /// Preparing a frame is mostly copying title memory up into the copies,
+    /// and it is done one range at a time on the submitting thread: the
+    /// frame line's "preparing" of 70-80 ms in the world, against 22-40 ms
+    /// of the card's own work. The runs are different offsets of one
+    /// mapping and of title memory, so several of them can be copied at
+    /// the same time. What stays on this thread: the marks in `copied`
+    /// (taken by the caller, before any copy runs, as before) and the notes
+    /// to the kept snapshots and to the card's side, once the bytes of
+    /// every run are in.
+    ///
+    /// What changes: only which thread the copy of a run is done on. The
+    /// bytes copied, the ranges noted and the order of the marks are those
+    /// of the one-thread path.
+    fn copy_runs(&self, mut runs: Vec<(usize, usize)>) -> usize {
+        // Reuse the walk's allocation and clip before calculating offsets.
+        let start = self.start as usize;
+        let end = start + self.len as usize;
+        runs.retain_mut(|(a, b)| {
+            *a = (*a).max(start);
+            *b = (*b).min(end);
+            *a < *b
+        });
+        let total: usize = runs.iter().map(|&(a, b)| b - a).sum();
+        // Keep small copies on the caller; large copies reuse the same
+        // workers as snapshotting and comparisons.
+        const PER_JOB: usize = 8 << 20;
+        let jobs = (total / PER_JOB).clamp(1, 6).min(runs.len());
+        if jobs < 2 {
+            return runs.iter().map(|&(a, b)| self.copy_timed(a, b)).sum();
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let data = self.data as usize;
+        let each = runs.len().div_ceil(jobs);
+        let runs = Arc::new(runs);
+        let work: Vec<Job> = (0..runs.len()).step_by(each).map(|from| {
+            let runs = runs.clone();
+            let to = (from + each).min(runs.len());
+            Box::new(move || {
+                for &(a, b) in &runs[from..to] {
+                    // SAFETY: clipped, disjoint runs in a live mapping.
+                    // wide waits for every job before this method returns,
+                    // and the card reads only after the submission is sent.
+                    let at = unsafe { (data as *mut u8).add(a - start) };
+                    crate::host::copy_mapped(at, a as *const u8, b - a, false);
+                }
+            }) as Job
+        }).collect();
+        wide(work);
+        // As `Shadow::copy` notes them, once the bytes of all runs are in.
+        for &(a, b) in runs.iter() {
+            self.changed(a - start, b - start);
+            self.card_changed(a - start, b - start);
+        }
+        #[cfg(feature = "diagnostics")]
+        STALE_COPY_NS.with(|ns| ns.set(ns.get() + started.elapsed().as_nanos() as u64));
+        total
     }
 
     /// [`Shadow::copy`] for [`Shadow::copy_stale`], its time noted for the
